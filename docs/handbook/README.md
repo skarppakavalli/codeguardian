@@ -25,7 +25,7 @@ The status labels describe the repository as inspected on 2026-12-31. Re-check t
 4. [Development, collaboration and testing](04-engineering-workflow.md)
 5. [Privacy and security](05-privacy-and-security.md)
 6. [Roadmap and acceptance criteria](06-roadmap.md)
-7. [Diagrams](../architecture/README.md)
+7. [Diagrams](../diagrams/README.md)
 
 ## Source of truth
 
