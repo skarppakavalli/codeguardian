@@ -5,11 +5,13 @@ It parses the source, converts syntax nodes into our Pydantic models, and return
 from tree_sitter import Node
 
 from codeguardian.models.common import (
+    CallSite,
     ImportInfo,
     Language,
 )
 from codeguardian.models.java import (
     JavaAccessModifier,
+    JavaAnnotation,
     JavaAttribute,
     JavaClass,
     JavaMethod,
@@ -167,10 +169,12 @@ class JavaExtractor:
             )
 
         modifiers = self._extract_modifiers(node)
+        annotations = self._extract_annotations(node, source)
         body = self._find_body(node)
 
         attributes = []
         methods = []
+        nested_classes = []
 
         if body is not None:
             for child in body.named_children:
@@ -187,16 +191,53 @@ class JavaExtractor:
                     methods.append(
                         self._extract_method(child, source)
                     )
+                elif child.type in CLASS_KINDS:
+                    nested_classes.append(
+                        self._extract_class(child, source)
+                    )
 
         return JavaClass(
             name=name,
             kind=CLASS_KINDS[node.type],
             access_modifier=self._extract_access_modifier(node),
             modifiers=modifiers,
+            annotations=annotations,
+            type_parameters=self._extract_type_parameters(node, source),
+            extends=self._extract_extends(node, source),
+            implements=self._extract_implements(node, source),
             attributes=attributes,
             methods=methods,
+            nested_classes=nested_classes,
             location=get_source_location(node),
         )
+
+    def _extract_extends(self, node: Node, source: bytes) -> list[str]:
+        if node.type == "interface_declaration":
+            container = next(
+                (child for child in node.named_children
+                 if child.type == "extends_interfaces"),
+                None,
+            )
+        else:
+            container = node.child_by_field_name("superclass")
+        if container is None:
+            return []
+        candidates = self._type_expressions(container)
+        return [get_node_text(child, source) or "" for child in candidates]
+
+    def _extract_implements(self, node: Node, source: bytes) -> list[str]:
+        container = node.child_by_field_name("interfaces")
+        if container is None:
+            return []
+        return [get_node_text(child, source) or ""
+                for child in self._type_expressions(container)]
+
+    @staticmethod
+    def _type_expressions(container: Node) -> list[Node]:
+        if len(container.named_children) == 1 \
+                and container.named_children[0].type == "type_list":
+            return list(container.named_children[0].named_children)
+        return list(container.named_children)
 
     def _extract_attributes(
         self,
@@ -212,6 +253,7 @@ class JavaExtractor:
             return []
 
         modifiers = self._extract_modifiers(node)
+        annotations = self._extract_annotations(node, source)
         attributes = []
 
         for child in node.named_children:
@@ -231,6 +273,7 @@ class JavaExtractor:
                         node
                     ),
                     modifiers=modifiers,
+                    annotations=self._extract_annotations(node, source),
                     initial_value=self._field_text(
                         child, "value", source
                     ),
@@ -259,6 +302,7 @@ class JavaExtractor:
             )
 
         modifiers = self._extract_modifiers(node)
+        annotations = self._extract_annotations(node, source)
 
         parameters = []
         parameters_node = node.child_by_field_name(
@@ -295,6 +339,10 @@ class JavaExtractor:
                 node
             ),
             modifiers=modifiers,
+            annotations=annotations,
+            throws=self._extract_throws(node, source),
+            type_parameters=self._extract_type_parameters(node, source),
+            calls=self._extract_calls(body, source),
             parameters=parameters,
             location=get_source_location(node),
             body_location=(
@@ -304,6 +352,37 @@ class JavaExtractor:
             ),
         )
 
+    def _extract_calls(self, body: Node | None, source: bytes) -> list[CallSite]:
+        calls = []
+
+        def visit(node: Node) -> None:
+            if node.type in CLASS_KINDS:
+                return
+            if node.type == "method_invocation":
+                calls.append(self._make_call_site(node, source))
+            for child in node.named_children:
+                visit(child)
+
+        if body is not None:
+            visit(body)
+        return calls
+
+    def _make_call_site(self, node: Node, source: bytes) -> CallSite:
+        name_node = node.child_by_field_name("name")
+        object_node = node.child_by_field_name("object")
+        arguments_node = node.child_by_field_name("arguments")
+        return CallSite(
+            name=get_node_text(name_node, source),
+            receiver=get_node_text(object_node, source),
+            arguments=(
+                [get_node_text(argument, source) or ""
+                 for argument in arguments_node.named_children]
+                if arguments_node is not None else []
+            ),
+            expression=get_node_text(node, source) or "",
+            location=get_source_location(node),
+        )
+
     def _extract_parameter(
         self,
         node: Node,
@@ -311,9 +390,21 @@ class JavaExtractor:
     ) -> JavaParameter | None:
 
         name = self._field_text(node, "name", source)
-        type_annotation = self._field_text(
-            node, "type", source
-        )
+        if name is None:
+            declarator = next(
+                (child for child in node.named_children
+                 if child.type == "variable_declarator"),
+                None,
+            )
+            name = self._field_text(declarator, "name", source) if declarator else None
+        type_annotation = self._field_text(node, "type", source)
+        if node.type == "spread_parameter":
+            type_node = next(
+                (child for child in node.named_children
+                 if child.type not in {"variable_declarator", "modifiers"}),
+                None,
+            )
+            type_annotation = (get_node_text(type_node, source) + "...") if type_node else None
 
         if name is None:
             return None
@@ -321,8 +412,48 @@ class JavaExtractor:
         return JavaParameter(
             name=name,
             type_annotation=type_annotation,
+            annotations=self._extract_annotations(node, source),
+            modifiers=[modifier for modifier in self._extract_modifiers(node)],
             location=get_source_location(node),
         )
+
+    def _extract_annotations(self, node: Node, source: bytes) -> list[JavaAnnotation]:
+        annotations = []
+        modifiers_node = next(
+            (child for child in node.named_children if child.type == "modifiers"),
+            None,
+        )
+        if modifiers_node is None:
+            return annotations
+        for child in modifiers_node.named_children:
+            if child.type not in {"annotation", "marker_annotation"}:
+                continue
+            name = self._field_text(child, "name", source)
+            if name is None:
+                continue
+            arguments_node = child.child_by_field_name("arguments")
+            arguments = (
+                [get_node_text(argument, source) or ""
+                 for argument in arguments_node.named_children]
+                if arguments_node is not None else []
+            )
+            annotations.append(JavaAnnotation(
+                name=name,
+                arguments=arguments,
+                location=get_source_location(child),
+            ))
+        return annotations
+
+    def _extract_throws(self, node: Node, source: bytes) -> list[str]:
+        throws = next(
+            (child for child in node.named_children if child.type == "throws"),
+            None,
+        )
+        return [get_node_text(child, source) or "" for child in throws.named_children] if throws else []
+
+    def _extract_type_parameters(self, node: Node, source: bytes) -> list[str]:
+        parameters = node.child_by_field_name("type_parameters")
+        return [get_node_text(child, source) or "" for child in parameters.named_children] if parameters else []
 
     def _extract_modifiers(
         self,

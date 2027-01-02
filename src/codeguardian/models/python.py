@@ -40,6 +40,7 @@ def classify_python_name(name: str) -> PythonNameConvention:
 
 class PythonNamedEntity(BaseSchema):
     name: str
+    qualified_name: str | None = None
 
     @property
     def name_convention(self) -> PythonNameConvention:
@@ -59,6 +60,7 @@ class PythonDecorator(BaseSchema):
 
 class PythonAttribute(PythonNamedEntity):
     kind: PythonAttributeKind
+    receiver: str | None = None
     type_annotation: str | None = None
     initial_value: str | None = None
     location: SourceLocation
@@ -76,10 +78,12 @@ class PythonFunction(PythonNamedEntity):
         default_factory=list
     )
     calls: list[CallSite] = Field(default_factory=list)
+    attributes: list[PythonAttribute] = Field(default_factory=list)
 
     nested_functions: list[PythonFunction] = Field(
         default_factory=list
     )
+    nested_classes: list[PythonClass] = Field(default_factory=list)
 
     documentation: str | None = None
     location: SourceLocation
